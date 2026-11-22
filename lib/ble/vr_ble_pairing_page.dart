@@ -200,7 +200,9 @@ class _BleControllerPageState extends State<VrBleControllerPage>
 }
 
 /// A single pre-headset setup route. An authenticated link completes this route
-/// alone and leaves Home/service alive. Pairing uses Bluetooth exclusively.
+/// alone and leaves Home/service alive. Pairing uses Bluetooth exclusively and
+/// lets the user switch between showing this Visor's QR or scanning a Visor's
+/// QR with the camera when this smartphone acts as the Joystick.
 class VrDevicePairingPage extends StatefulWidget {
   const VrDevicePairingPage({
     super.key,
@@ -208,22 +210,63 @@ class VrDevicePairingPage extends StatefulWidget {
     required this.startBluetooth,
     required this.onCompleted,
     this.autoStart = false,
+    this.initialScanTab = false,
     this.hasRegisteredPeer = false,
     this.syncingPeerListenable,
+    this.cameraFactory,
+    this.customInviteBuilder,
+    this.scanHeaderBannerBuilder,
+    this.scanSupportedTransports = const {VrTransportType.bluetoothLe},
+    this.scanControllerBuilder,
   });
 
   final VrRemoteControllerService service;
   final Future<VrPairingPayload> Function() startBluetooth;
   final ValueChanged<bool> onCompleted;
   final bool autoStart;
+
+  /// When `true`, opens directly on the **Leer QR (Joystick)** camera scanner
+  /// tab instead of the **Mostrar QR (Visor)** tab.
+  final bool initialScanTab;
+
   final bool hasRegisteredPeer;
   final ValueListenable<bool>? syncingPeerListenable;
+
+  /// Optional camera backend override forwarded to the embedded QR scanner tab
+  /// (useful for desktop/headless widget tests).
+  final VrPairingCameraSession Function()? cameraFactory;
+
+  /// Optional custom invite handler (e.g. `vrlizate://beacon?...`) forwarded to
+  /// the embedded QR scanner tab.
+  final Widget? Function(BuildContext, String rawCode)? customInviteBuilder;
+
+  /// Optional banner displayed above the scanner form inside the QR tab.
+  final Widget Function(
+    BuildContext context,
+    Future<void> Function(Widget page) openCustomPage,
+  )?
+  scanHeaderBannerBuilder;
+
+  /// Transports accepted by the **Leer QR (Joystick)** tab.
+  final Set<VrTransportType> scanSupportedTransports;
+
+  /// Controller route builder invoked after a valid QR scan. Defaults to
+  /// [buildVrPairedController].
+  final Widget Function(BuildContext, VrPairingPayload)? scanControllerBuilder;
 
   static Future<bool> show(
     BuildContext context, {
     required VrRemoteControllerService service,
     required VrBleHost bluetooth,
     bool autoStart = true,
+    bool initialScanTab = false,
+    VrPairingCameraSession Function()? cameraFactory,
+    Widget? Function(BuildContext, String rawCode)? customInviteBuilder,
+    Widget Function(
+      BuildContext context,
+      Future<void> Function(Widget page) openCustomPage,
+    )?
+    scanHeaderBannerBuilder,
   }) {
     final navigator = Navigator.of(context);
     unawaited(
@@ -256,8 +299,12 @@ class VrDevicePairingPage extends StatefulWidget {
         startBluetooth: bluetooth.start,
         onCompleted: complete,
         autoStart: autoStart,
+        initialScanTab: initialScanTab,
         hasRegisteredPeer: VrVisorBleIdentityStore.instance.hasRegisteredPeer,
         syncingPeerListenable: bluetooth.syncingPeerListenable,
+        cameraFactory: cameraFactory,
+        customInviteBuilder: customInviteBuilder,
+        scanHeaderBannerBuilder: scanHeaderBannerBuilder,
       ),
     );
     return navigator
@@ -291,6 +338,7 @@ class _VrDevicePairingPageState extends State<VrDevicePairingPage> {
   bool _completed = false;
   bool _isPeerSyncing = false;
   bool _showQrWhenRegistered = false;
+  late bool _scanQrTab = widget.initialScanTab;
   VrPairingPayload? _invitation;
   String? _error;
 
@@ -303,12 +351,29 @@ class _VrDevicePairingPageState extends State<VrDevicePairingPage> {
       (_) => _checkConnected(),
     );
     _checkConnected();
-    if (widget.autoStart && !widget.service.isConnected) {
+    if (widget.autoStart && !_scanQrTab && !widget.service.isConnected) {
       WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && !_completed && _invitation == null && !_busy) {
+        if (mounted &&
+            !_completed &&
+            !_scanQrTab &&
+            _invitation == null &&
+            !_busy) {
           unawaited(_start());
         }
       });
+    }
+  }
+
+  void _selectTab({required bool scanQr}) {
+    if (_scanQrTab == scanQr) return;
+    setState(() => _scanQrTab = scanQr);
+    if (!scanQr &&
+        widget.autoStart &&
+        !_completed &&
+        !widget.service.isConnected &&
+        _invitation == null &&
+        !_busy) {
+      unawaited(_start());
     }
   }
 
@@ -587,8 +652,8 @@ class _VrDevicePairingPageState extends State<VrDevicePairingPage> {
           ],
           Text(
             '1. Abre VRlizate en el otro teléfono.\n'
-            '2. Elige «Usar como mando» y escanea este QR.\n'
-            '3. Al conectar, la pantalla pasará sola al modo Visor VR.',
+            '2. Entra a «Emparejar Joystick» y abre la pestaña «Leer QR (Joystick)».\n'
+            '3. Escanea este QR y la pantalla pasará sola al modo Visor VR.',
             style: TextStyle(fontSize: compact ? 14.5 : 17, height: 1.42),
           ),
           const SizedBox(height: 8),
@@ -627,19 +692,43 @@ class _VrDevicePairingPageState extends State<VrDevicePairingPage> {
     );
   }
 
-  @override
-  Widget build(BuildContext context) => Scaffold(
-    backgroundColor: const Color(0xFF080E1D),
-    appBar: AppBar(
-      title: const Text('Sincronizar Visor con Joystick'),
-      actions: [
-        TextButton(
-          onPressed: () => widget.onCompleted(false),
-          child: const Text('Volver al visor'),
-        ),
-      ],
-    ),
-    body: LayoutBuilder(
+  Widget _buildModeTabBar() {
+    return Container(
+      padding: const EdgeInsets.fromLTRB(12, 8, 12, 8),
+      decoration: const BoxDecoration(
+        color: Color(0xFF0C1428),
+        border: Border(bottom: BorderSide(color: Color(0x2600E5FF))),
+      ),
+      child: Row(
+        children: [
+          Expanded(
+            child: _PairingRoleTabPill(
+              tabKey: const ValueKey('vr_pairing_tab_visor'),
+              selected: !_scanQrTab,
+              icon: Icons.qr_code_2_rounded,
+              label: 'Mostrar QR (Visor)',
+              accentColor: const Color(0xFF00E5FF),
+              onTap: () => _selectTab(scanQr: false),
+            ),
+          ),
+          const SizedBox(width: 8),
+          Expanded(
+            child: _PairingRoleTabPill(
+              tabKey: const ValueKey('vr_pairing_tab_scan_qr'),
+              selected: _scanQrTab,
+              icon: Icons.qr_code_scanner_rounded,
+              label: 'Leer QR (Joystick)',
+              accentColor: const Color(0xFF34D399),
+              onTap: () => _selectTab(scanQr: true),
+            ),
+          ),
+        ],
+      ),
+    );
+  }
+
+  Widget _buildVisorBody() {
+    return LayoutBuilder(
       builder: (context, constraints) {
         final isPortrait = constraints.maxWidth < 560;
         if (isPortrait) {
@@ -669,6 +758,109 @@ class _VrDevicePairingPageState extends State<VrDevicePairingPage> {
           ],
         );
       },
+    );
+  }
+
+  Widget _buildScannerTabBody() {
+    return VrControllerPairingPage(
+      key: const ValueKey('vr_pairing_embedded_scanner'),
+      embedded: true,
+      cameraFactory: widget.cameraFactory,
+      supportedTransports: widget.scanSupportedTransports,
+      controllerBuilder:
+          widget.scanControllerBuilder ?? buildVrPairedController,
+      customInviteBuilder: widget.customInviteBuilder,
+      headerBannerBuilder: widget.scanHeaderBannerBuilder,
+    );
+  }
+
+  @override
+  Widget build(BuildContext context) => Scaffold(
+    backgroundColor: const Color(0xFF080E1D),
+    appBar: AppBar(
+      title: const Text('Sincronizar Visor con Joystick'),
+      actions: [
+        TextButton(
+          onPressed: () => widget.onCompleted(false),
+          child: const Text('Volver al visor'),
+        ),
+      ],
+    ),
+    body: Column(
+      children: [
+        _buildModeTabBar(),
+        Expanded(
+          child: _scanQrTab ? _buildScannerTabBody() : _buildVisorBody(),
+        ),
+      ],
     ),
   );
+}
+
+class _PairingRoleTabPill extends StatelessWidget {
+  const _PairingRoleTabPill({
+    required this.tabKey,
+    required this.selected,
+    required this.icon,
+    required this.label,
+    required this.accentColor,
+    required this.onTap,
+  });
+
+  final Key tabKey;
+  final bool selected;
+  final IconData icon;
+  final String label;
+  final Color accentColor;
+  final VoidCallback onTap;
+
+  @override
+  Widget build(BuildContext context) {
+    return Material(
+      color: Colors.transparent,
+      child: InkWell(
+        key: tabKey,
+        onTap: onTap,
+        borderRadius: BorderRadius.circular(12),
+        child: Container(
+          padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 9),
+          decoration: BoxDecoration(
+            color: selected
+                ? accentColor.withValues(alpha: 0.18)
+                : const Color(0xFF111A30),
+            borderRadius: BorderRadius.circular(12),
+            border: Border.all(
+              color: selected
+                  ? accentColor.withValues(alpha: 0.88)
+                  : Colors.white12,
+              width: selected ? 1.3 : 1.0,
+            ),
+          ),
+          child: Row(
+            mainAxisAlignment: MainAxisAlignment.center,
+            children: [
+              Icon(
+                icon,
+                size: 16,
+                color: selected ? accentColor : Colors.white60,
+              ),
+              const SizedBox(width: 6),
+              Flexible(
+                child: Text(
+                  label,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(
+                    color: selected ? Colors.white : Colors.white70,
+                    fontSize: 12,
+                    fontWeight: FontWeight.w800,
+                  ),
+                ),
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
+  }
 }
