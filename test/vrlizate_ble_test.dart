@@ -744,4 +744,103 @@ void main() {
       service.dispose();
     },
   );
+
+  test(
+    'NEON-035: VrBleHost resumes connectable advertising after client disconnect for automatic reconnect',
+    () async {
+      final gatt = _FakeGattPeripheral();
+      final service = VrRemoteControllerService();
+      final adapterStates = StreamController<BluetoothAdapterState>.broadcast();
+      final host = VrBleHost(
+        service,
+        gatt: gatt,
+        prepareBluetooth: () async {},
+        adapterStates: adapterStates.stream,
+      );
+
+      final invitation = await host.start();
+      expect(
+        gatt.calls.where((c) => c == 'advertise:${invitation.bleServiceUuid}'),
+        hasLength(1),
+      );
+
+      // Client connects and subscribes, then Android peripheral stops advertising
+      // as happens on real phones, and then client drops.
+      gatt.incoming.add(
+        const VrBleGattEvent(
+          type: VrBleGattEventType.duplexClientSubscribed,
+          deviceId: 'moto-edge-1',
+        ),
+      );
+      gatt.advertising = false;
+      gatt.incoming.add(
+        const VrBleGattEvent(
+          type: VrBleGattEventType.clientDisconnected,
+          deviceId: 'moto-edge-1',
+        ),
+      );
+
+      await Future<void>.delayed(const Duration(milliseconds: 180));
+      expect(gatt.advertising, isTrue);
+      expect(
+        gatt.calls.where((c) => c == 'advertise:${invitation.bleServiceUuid}'),
+        hasLength(2),
+      );
+
+      await host.dispose();
+      await adapterStates.close();
+      service.dispose();
+    },
+  );
+
+  test(
+    'NEON-035: classifyVrBleControllerFailure marks transient HCI/GATT disconnect codes retryable without relaxing auth errors',
+    () {
+      for (final code in [0x13, 0x16, 0x22, 0x28, 0x85]) {
+        final ex = classifyVrBleControllerFailure(
+          FlutterBluePlusException(
+            ErrorPlatform.android,
+            'connect',
+            code,
+            'transient connect $code',
+          ),
+        );
+        expect(ex.canRetry, isTrue, reason: 'connect code 0x${code.toRadixString(16)}');
+      }
+
+      for (final code in [0x13, 0x16, 0x85, 0x101]) {
+        final ex = classifyVrBleControllerFailure(
+          FlutterBluePlusException(
+            ErrorPlatform.android,
+            'writeCharacteristic',
+            code,
+            'transient gatt $code',
+          ),
+        );
+        expect(ex.canRetry, isTrue, reason: 'gatt code 0x${code.toRadixString(16)}');
+      }
+
+      // GATT 0x08 (insufficient authorization) MUST remain non-retryable.
+      final gattAuth = classifyVrBleControllerFailure(
+        FlutterBluePlusException(
+          ErrorPlatform.android,
+          'writeCharacteristic',
+          0x08,
+          'GATT_INSUFFICIENT_AUTHORIZATION',
+        ),
+      );
+      expect(gattAuth.canRetry, isFalse);
+
+      // FBP connectionCanceled must retry cleanly.
+      final canceled = classifyVrBleControllerFailure(
+        FlutterBluePlusException(
+          ErrorPlatform.fbp,
+          'connect',
+          FbpErrorCode.connectionCanceled.index,
+          'connectionCanceled',
+        ),
+      );
+      expect(canceled.canRetry, isTrue);
+    },
+  );
 }

@@ -33,7 +33,8 @@ VrControllerConnectionException classifyVrBleControllerFailure(Object error) {
     if (error.platform == ErrorPlatform.fbp) {
       retry =
           error.code == FbpErrorCode.timeout.index ||
-          error.code == FbpErrorCode.deviceIsDisconnected.index;
+          error.code == FbpErrorCode.deviceIsDisconnected.index ||
+          error.code == FbpErrorCode.connectionCanceled.index;
     } else if (error.platform == ErrorPlatform.android) {
       // flutter_blue_plus_android 7.0.4 FlutterBluePlusPlugin.java maps connect
       // status via hciStatusString, but GATT operations via gattErrorString.
@@ -43,6 +44,11 @@ VrControllerConnectionException classifyVrBleControllerFailure(Object error) {
         retry = const {
           0x04, // PAGE_TIMEOUT
           0x08, // LINK_SUPERVISION_TIMEOUT
+          0x10, // CONNECTION_ACCEPT_TIMEOUT
+          0x13, // REMOTE_USER_TERMINATED_CONNECTION
+          0x16, // CONNECTION_TERMINATED_BY_LOCAL_HOST
+          0x22, // LMP_RESPONSE_TIMEOUT
+          0x28, // INSTANT_PASSED
           0x3e, // CONNECTION_FAILED_ESTABLISHMENT
           0x85, // ANDROID_SPECIFIC_ERROR (common GATT 133 failure)
           0x8f, // GATT_CONNECTION_CONGESTED
@@ -57,9 +63,12 @@ VrControllerConnectionException classifyVrBleControllerFailure(Object error) {
         'writeDescriptor',
       }.contains(error.function)) {
         retry = const {
+          0x13, // GATT_CONN_TERMINATE_PEER_USER
+          0x16, // GATT_CONN_TERMINATE_LOCAL_HOST
           0x84, // GATT_BUSY
           0x85, // GATT_ERROR
           0x8f, // GATT_CONNECTION_CONGESTED
+          0x101, // GATT_FAILURE (generic transient Android disconnect)
         }.contains(error.code);
       }
     }
@@ -250,6 +259,7 @@ class VrBleHost {
   bool _shouldRun = false;
   BluetoothAdapterState? _adapterState;
   int _adapterGeneration = 0;
+  Timer? _readvertiseTimer;
 
   Future<VrPairingPayload> start() {
     _shouldRun = true;
@@ -386,6 +396,8 @@ class VrBleHost {
     }
     _adapterGeneration++;
     _started = false;
+    _readvertiseTimer?.cancel();
+    _readvertiseTimer = null;
     _closePeers();
     final starting = _starting;
     _resetting = _resetting.then((_) async {
@@ -464,6 +476,8 @@ class VrBleHost {
           }
         }
       case VrBleGattEventType.duplexClientSubscribed:
+        _readvertiseTimer?.cancel();
+        _readvertiseTimer = null;
         if (_peers.containsKey(id)) return;
         if (_peers.length >= 4) {
           unawaited(_gatt.disconnectDuplexClient(deviceId: id));
@@ -489,6 +503,7 @@ class VrBleHost {
             _peers.remove(id);
             _updateSyncingPeer();
             await _gatt.disconnectDuplexClient(deviceId: id);
+            _scheduleReadvertiseForReconnect();
           },
         );
         final negotiatedMtu = event.mtu ?? _peerMtus[id] ?? 23;
@@ -525,14 +540,44 @@ class VrBleHost {
         final peer = _peers.remove(id);
         _updateSyncingPeer();
         if (peer != null) unawaited(peer.link.close());
+        _scheduleReadvertiseForReconnect();
       case VrBleGattEventType.clientDisconnected:
         _peerMtus.remove(id);
         final peer = _peers.remove(id);
         _updateSyncingPeer();
         if (peer != null) unawaited(peer.link.close());
+        _scheduleReadvertiseForReconnect();
       default:
         break;
     }
+  }
+
+  /// Ensures Android/iOS BLE peripherals resume connectable advertising after a
+  /// joystick drops so automatic reconnection succeeds without re-scanning QR.
+  void _scheduleReadvertiseForReconnect() {
+    if (_disposed || !_started || !_shouldRun || _peers.isNotEmpty) return;
+    if (_adapterState != null &&
+        _adapterState != BluetoothAdapterState.on &&
+        _adapterState != BluetoothAdapterState.unknown) {
+      return;
+    }
+    _readvertiseTimer?.cancel();
+    final generation = _adapterGeneration;
+    _readvertiseTimer = Timer(const Duration(milliseconds: 120), () {
+      _readvertiseTimer = null;
+      if (_disposed ||
+          !_started ||
+          !_shouldRun ||
+          _peers.isNotEmpty ||
+          generation != _adapterGeneration) {
+        return;
+      }
+      unawaited(
+        _gatt
+            .startConnectableAdvertising(serviceUuid: serviceUuid)
+            .catchError((_) => false),
+      );
+    });
   }
 
   void _closePeers() {
@@ -547,6 +592,8 @@ class VrBleHost {
   }
 
   Future<void> _stopNative() async {
+    _readvertiseTimer?.cancel();
+    _readvertiseTimer = null;
     try {
       await _gatt.stopAdvertising();
       await _gatt.stopDuplexService();
@@ -559,6 +606,8 @@ class VrBleHost {
     if (_disposed) return;
     _disposed = true;
     _shouldRun = false;
+    _readvertiseTimer?.cancel();
+    _readvertiseTimer = null;
     _closePeers();
     _syncingPeer.dispose();
     _activeLinkQuality.dispose();
