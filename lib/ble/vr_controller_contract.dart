@@ -384,6 +384,26 @@ abstract final class VrControllerContract {
       VrControllerButton.a: 'Elegir',
       VrControllerButton.b: 'Salir',
     }),
+    'emudra_sanctuary': VrDemoControls('emudra_sanctuary', {
+      VrControllerButton.a: 'Siguiente reto',
+      VrControllerButton.b: 'Salir',
+      VrControllerButton.x: 'Calibrar manos',
+      VrControllerButton.y: 'Reiniciar',
+    }),
+    'spatial_photos_3d': VrDemoControls('spatial_photos_3d', {
+      VrControllerButton.a: 'Abrir foto',
+      VrControllerButton.b: 'Salir',
+      VrControllerButton.x: 'Siguiente',
+      VrControllerButton.y: 'Profundidad',
+      VrControllerButton.l: 'Anterior',
+      VrControllerButton.r: 'Siguiente',
+    }),
+    'mr_portal_room': VrDemoControls('mr_portal_room', {
+      VrControllerButton.a: 'Colocar portal',
+      VrControllerButton.b: 'Salir',
+      VrControllerButton.x: 'Cambiar mundo',
+      VrControllerButton.y: 'Passthrough',
+    }),
   };
 
   /// Ids with an explicit row; the contract test checks it against the
