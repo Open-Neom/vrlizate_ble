@@ -25,6 +25,9 @@ abstract final class VrHybridWireConstants {
   static const stateKind = 3;
   static const compactGamepadKind = 4;
   static const stateAckKind = 5;
+  static const pongAckKind = 6;
+  static const visionKind = 7;
+  static const maxVisionDatagramBytes = 1200;
 
   static const pingPongPacketBytes =
       33; // 4 magic + 1 kind + 4 seq + 8 us + 16 mac
@@ -58,6 +61,35 @@ Uint8List _computeTag(List<int> key, Uint8List body) {
     digest.sublist(0, VrHybridWireConstants.hmacTagBytes),
   );
 }
+
+// Sequence-only acknowledgements and bounded vision snapshots share the
+// VRU1 envelope but never share the gamepad sequence space.
+Uint8List _signedPacket(
+  List<int> key,
+  int kind,
+  int sequence, [
+  Uint8List? payload,
+]) {
+  final end = 9 + (payload?.length ?? 0);
+  final packet = Uint8List(end + VrHybridWireConstants.hmacTagBytes)
+    ..[0] = 0x56
+    ..[1] = 0x52
+    ..[2] = 0x55
+    ..[3] = 0x31
+    ..[4] = kind;
+  ByteData.sublistView(
+    packet,
+  ).setUint32(5, sequence & 0xffffffff, Endian.little);
+  if (payload != null) packet.setRange(9, end, payload);
+  packet.setAll(end, _computeTag(key, Uint8List.sublistView(packet, 0, end)));
+  return packet;
+}
+
+bool _isVisionSnapshot(Map<String, dynamic> payload) =>
+    payload[VrJoystickConstants.fieldType] ==
+        VrJoystickConstants.visionTelemetryMessageType &&
+    payload.containsKey(VrJoystickConstants.fieldHandFrameUs) &&
+    !payload.containsKey(VrJoystickConstants.fieldJoystickMiniFrame);
 
 bool _verifyTagConstantTime(
   List<int> key,
@@ -189,6 +221,11 @@ class VrHybridBleUdpHostLink
   Timer? _udpWatchdog;
   final Stopwatch _clock = Stopwatch()..start();
   int? _lastUdpPacketUs;
+  int? _lastVisionSeq;
+  int? _pendingPongSeq;
+  int _pongSentUs = 0;
+  int _lastRttUs = 0;
+  double? _smoothedRttMs;
   int? _lastDeliveredStateSequence;
   InternetAddress? _lastClientAddress;
   int _lastClientPort = 0;
@@ -262,6 +299,7 @@ class VrHybridBleUdpHostLink
           'ips': ips,
           'nonce': _offerNonce,
           'compactGamepadV1': true,
+          'fastTelemetryV1': true,
           if (_visorSummary != null) 'caps': _visorSummary,
         }),
       );
@@ -269,12 +307,23 @@ class VrHybridBleUdpHostLink
   }
 
   void _checkUdpFreshness() {
-    if (!_open || !_udpReceivingStates) return;
+    if (!_open) return;
+    final now = _clock.elapsedMicroseconds;
     final lastUs = _lastUdpPacketUs;
-    if (lastUs != null && _clock.elapsedMicroseconds - lastUs > 700000) {
-      _udpReceivingStates = false;
-      _recomputeQuality();
+    if (_udpReceivingStates && lastUs != null && now - lastUs > 700000) {
+      _resumeBle();
+    } else if (_smoothedRttMs != null && now - _lastRttUs > 700000) {
+      _smoothedRttMs = null;
+      if (_udpReceivingStates) _recomputeQuality();
     }
+  }
+
+  void _resumeBle() {
+    _pendingPongSeq = null;
+    _smoothedRttMs = null;
+    if (!_udpReceivingStates) return;
+    _udpReceivingStates = false;
+    _recomputeQuality();
   }
 
   void _onUdpSocketEvent(RawSocketEvent event) {
@@ -345,17 +394,11 @@ class VrHybridBleUdpHostLink
     if (!_open || socket == null || addr == null || _lastClientPort <= 0) {
       return;
     }
-    final body = Uint8List(9)
-      ..[0] = 0x56
-      ..[1] = 0x52
-      ..[2] = 0x55
-      ..[3] = 0x31
-      ..[4] = VrHybridWireConstants.stateAckKind;
-    ByteData.sublistView(body).setUint32(5, sequence & 0xFFFFFFFF, Endian.little);
-    final tag = _computeTag(_udpKey, body);
-    final ack = Uint8List(VrHybridWireConstants.stateAckDatagramBytes)
-      ..setRange(0, 9, body)
-      ..setRange(9, 25, tag);
+    final ack = _signedPacket(
+      _udpKey,
+      VrHybridWireConstants.stateAckKind,
+      sequence,
+    );
     try {
       socket.send(ack, addr, _lastClientPort);
     } catch (_) {}
@@ -387,8 +430,63 @@ class VrHybridBleUdpHostLink
         ..setRange(0, 17, pongBody)
         ..setRange(17, 33, tag);
       try {
-        socket.send(pong, dg.address, dg.port);
+        if (socket.send(pong, dg.address, dg.port) > 0) {
+          _pendingPongSeq = ByteData.sublistView(
+            data,
+          ).getUint32(5, Endian.little);
+          _pongSentUs = _clock.elapsedMicroseconds;
+        }
       } catch (_) {}
+      return;
+    }
+
+    if (kind == VrHybridWireConstants.pongAckKind) {
+      // Measure pong -> acknowledgement on the visor clock. No clock offset
+      // estimation and no dependency on the phone's reported latency.
+      if (_pendingPongSeq == null ||
+          !_verifyTagConstantTime(_udpKey, data, 9)) {
+        return;
+      }
+      if (ByteData.sublistView(data).getUint32(5, Endian.little) !=
+          _pendingPongSeq) {
+        return;
+      }
+      _pendingPongSeq = null;
+      final now = _clock.elapsedMicroseconds;
+      final sample = (now - _pongSentUs) / 1000;
+      if (sample <= 0 || sample > 60) return;
+      _lastRttUs = now;
+      final previous = _smoothedRttMs;
+      final next = previous == null ? sample : previous * .7 + sample * .3;
+      _smoothedRttMs = next;
+      final published = _quality.value.rttMs;
+      if (_udpReceivingStates &&
+          (published == null || (next - published).abs() >= 1.5)) {
+        _recomputeQuality();
+      }
+      return;
+    }
+
+    if (kind == VrHybridWireConstants.visionKind) {
+      if (data.length <= VrHybridWireConstants.stateAckDatagramBytes ||
+          data.length > VrHybridWireConstants.maxVisionDatagramBytes) {
+        return;
+      }
+      final end = data.length - VrHybridWireConstants.hmacTagBytes;
+      if (!_verifyTagConstantTime(_udpKey, data, end)) return;
+      final seq = ByteData.sublistView(data).getUint32(5, Endian.little);
+      if (_lastVisionSeq != null && !_isNewerSequence32(seq, _lastVisionSeq!)) {
+        return;
+      }
+      try {
+        final text = utf8.decode(Uint8List.sublistView(data, 9, end));
+        final json = jsonDecode(text);
+        if (json is! Map<String, dynamic> || !_isVisionSnapshot(json)) return;
+        _lastVisionSeq = seq;
+        _messages.add(text);
+      } on FormatException {
+        // Ignore invalid snapshots without touching controller state.
+      }
       return;
     }
 
@@ -476,6 +574,7 @@ class VrHybridBleUdpHostLink
               return;
             }
             _lastDeliveredStateSequence = seq;
+            _resumeBle();
           }
         }
       } catch (_) {}
@@ -498,10 +597,13 @@ class VrHybridBleUdpHostLink
       visorSummary: _visorSummary,
       joystickSummary: _joystickSummary,
     );
+    final rtt = _udpReceivingStates ? _smoothedRttMs : null;
     final next = VrControllerLinkQuality(
       transport: transport,
       recommendedHz: hz,
       canCarryVideoCast: _udpReceivingStates,
+      rttMs: rtt,
+      oneWayEstimateMs: rtt == null ? null : rtt / 2,
       peerSupportsMotion: _joystickSummary?['gyro'] != false,
       peerSupportsConcurrentCameras: _joystickSummary?['cam3'] == true,
       peerDeviceClass: _joystickSummary?['cls'] as String?,
@@ -555,7 +657,10 @@ class _PendingUdpEdge {
 /// to ~3 ms 5 GHz UDP automatically, and fails over instantaneously (< 320 ms)
 /// to 1-packet BLE if Wi-Fi drops.
 class VrHybridBleUdpClientLink
-    implements VrObservableControllerLink, VrCompactGamepadCapableLink {
+    implements
+        VrObservableControllerLink,
+        VrCompactGamepadCapableLink,
+        VrFastVisionLink {
   VrHybridBleUdpClientLink({
     required VrControllerLink bleLink,
     required this.sessionToken,
@@ -598,13 +703,17 @@ class VrHybridBleUdpClientLink
   InternetAddress? _activeAddress;
   bool _udpActive = false;
   bool _peerSupportsCompactGamepad = false;
+  bool _fastTelemetry = false;
+  int _visionSeq = 0;
   double? _smoothedRttMs;
   int _pingSeq = 0;
   int _unansweredPingBursts = 0;
   int? _lastPongUs;
+  int _lastRttSampleUs = 0;
   Uint8List? _lastUdpDiscreteBytes;
   int? _lastCompactDiscreteSignature;
   String? _pendingBleFailoverSyncJson;
+  int _pendingBleFailoverSequence = 0;
   final List<_PendingUdpEdge> _pendingEdges = <_PendingUdpEdge>[];
   Timer? _keepaliveTimer;
   Timer? _edgeRetransmitTimer;
@@ -691,6 +800,7 @@ class VrHybridBleUdpClientLink
       _visorSummary = caps.cast<String, Object?>();
     }
     _peerSupportsCompactGamepad = offer['compactGamepadV1'] == true;
+    _fastTelemetry = offer['fastTelemetryV1'] == true;
     final port = offer['udpPort'];
     final nonce = offer['nonce'];
     final rawIps = offer['ips'];
@@ -742,6 +852,10 @@ class VrHybridBleUdpClientLink
     if (!_udpActive) return;
     _udpActive = false;
     _activeAddress = null;
+    _lastPongUs = null;
+    _smoothedRttMs = null;
+    _lastUdpDiscreteBytes = null;
+    _lastCompactDiscreteSignature = null;
     _pendingEdges.clear();
     _edgeRetransmitTimer?.cancel();
     _edgeRetransmitTimer = null;
@@ -773,6 +887,11 @@ class VrHybridBleUdpClientLink
         if (_lastPongUs != null && nowUs - _lastPongUs! > 320000) {
           // Fast seamless failover back to BLE + immediate discrete state sync!
           _demoteUdpToBle();
+        } else if (_smoothedRttMs != null &&
+            nowUs - _lastRttSampleUs > 700000) {
+          // State ACKs can prove liveness, but are not RTT samples.
+          _smoothedRttMs = null;
+          _recomputeQuality();
         }
         _sendPingBurst();
       } else {
@@ -845,6 +964,9 @@ class VrHybridBleUdpClientLink
         if (_pendingEdges.isEmpty) {
           _edgeRetransmitTimer?.cancel();
           _edgeRetransmitTimer = null;
+        }
+        // Retries may have expired while a prior ACK was in flight.
+        if (_isSequenceAtLeast32(ackSeq, _pendingBleFailoverSequence)) {
           _pendingBleFailoverSyncJson = null;
         }
         continue;
@@ -860,7 +982,20 @@ class VrHybridBleUdpClientLink
       if (nowUs < sentUs) continue;
       final rttMs = (nowUs - sentUs) / 1000.0;
       if (rttMs > 60.0) continue; // Keep BLE if Wi-Fi is severely congested.
+      if (_fastTelemetry) {
+        final ack = _signedPacket(
+          key,
+          VrHybridWireConstants.pongAckKind,
+          bd.getUint32(5, Endian.little),
+        );
+        try {
+          socket.send(ack, dg.address, dg.port);
+        } on SocketException {
+          // Missing RTT is preferable to treating it as a controller failure.
+        }
+      }
       _lastPongUs = nowUs;
+      _lastRttSampleUs = nowUs;
       _unansweredPingBursts = 0;
       _smoothedRttMs = _smoothedRttMs == null
           ? rttMs
@@ -1066,11 +1201,10 @@ class VrHybridBleUdpClientLink
       ..[4] = VrHybridWireConstants.compactGamepadKind
       ..setRange(5, 51, encoded);
     final tag = _computeTag(key, body);
-    final datagram = Uint8List(
-      VrHybridWireConstants.compactGamepadDatagramBytes,
-    )
-      ..setRange(0, 51, body)
-      ..setRange(51, 67, tag);
+    final datagram =
+        Uint8List(VrHybridWireConstants.compactGamepadDatagramBytes)
+          ..setRange(0, 51, body)
+          ..setRange(51, 67, tag);
 
     final sig = _compactDiscreteSignature(frame);
     final edge = _lastCompactDiscreteSignature != sig;
@@ -1078,13 +1212,47 @@ class VrHybridBleUdpClientLink
     if (written <= 0) return false;
     if (edge) {
       _lastCompactDiscreteSignature = sig;
+      _pendingBleFailoverSequence = frame.sequence;
       _pendingBleFailoverSyncJson = _compactToBleFallbackJson(frame);
       _enqueueEdgeRetry(frame.sequence, datagram);
     }
     return true;
   }
 
-  bool _trySendStateOverUdp(String json) {
+  @override
+  bool get supportsFastVision => _open && _udpActive && _fastTelemetry;
+
+  @override
+  bool trySendVision(Map<String, Object?> payload) {
+    final socket = _udpSocket;
+    final target = _activeAddress;
+    final key = _udpKey;
+    if (!supportsFastVision ||
+        socket == null ||
+        target == null ||
+        key == null ||
+        !_isVisionSnapshot(payload)) {
+      return false;
+    }
+    final bytes = utf8.encode(jsonEncode(payload));
+    if (bytes.length + VrHybridWireConstants.stateAckDatagramBytes >
+        VrHybridWireConstants.maxVisionDatagramBytes) {
+      return false;
+    }
+    final packet = _signedPacket(
+      key,
+      VrHybridWireConstants.visionKind,
+      ++_visionSeq,
+      bytes,
+    );
+    try {
+      return socket.send(packet, target, _remoteUdpPort) > 0;
+    } on SocketException {
+      return false;
+    }
+  }
+
+  bool? _trySendStateOverUdp(String json) {
     final socket = _udpSocket;
     final key = _udpKey;
     final target = _activeAddress;
@@ -1105,8 +1273,8 @@ class VrHybridBleUdpClientLink
     if (encoded.isEmpty ||
         encoded[0] != 1 ||
         encoded.length != VrBleWireCodec.statePacketBytes) {
-      // Control packet (tag == 2): keep on reliable BLE!
-      return false;
+      // Unrelated control packet. It does not replace an outstanding input.
+      return null;
     }
     final seq = ByteData.sublistView(encoded).getUint32(4, Endian.little);
     final body = Uint8List(27)
@@ -1127,6 +1295,7 @@ class VrHybridBleUdpClientLink
     if (written <= 0) return false;
     if (edge) {
       _recordDiscrete(encoded);
+      _pendingBleFailoverSequence = seq;
       _pendingBleFailoverSyncJson = json;
       _enqueueEdgeRetry(seq, datagram);
     }
@@ -1142,15 +1311,18 @@ class VrHybridBleUdpClientLink
       _ble.add(_compactToBleFallbackJson(data));
       return;
     }
+    var replacesState = false;
     if (data is String && _udpActive) {
       try {
-        if (_trySendStateOverUdp(data)) return;
+        final sent = _trySendStateOverUdp(data);
+        if (sent == true) return;
+        replacesState = sent == false;
       } catch (_) {
         // Malformed payload falls through to _ble.add for canonical handling.
       }
     }
-    _pendingBleFailoverSyncJson = null;
     _ble.add(data);
+    if (replacesState) _pendingBleFailoverSyncJson = null;
   }
 
   @override

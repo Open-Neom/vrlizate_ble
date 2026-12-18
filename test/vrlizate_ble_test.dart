@@ -88,6 +88,23 @@ class _FakeGattPeripheral implements VrBleGattPeripheralAdapter {
 }
 
 void main() {
+  test('both Sanctuary identifiers resolve to one controller contract', () {
+    const id = 'vmudra_sanctuary';
+    const legacy = 'emudra_sanctuary';
+    final controls = VrControllerContract.forDemo(id);
+    expect(controls.demoId, id);
+    expect(controls.label(VrControllerButton.a), 'Siguiente reto');
+    expect(controls.label(VrControllerButton.b), 'Reto anterior');
+    expect(controls.label(VrControllerButton.x), 'Opciones');
+    expect(controls.label(VrControllerButton.y), 'Primer reto');
+    expect(controls.label(VrControllerButton.l), 'Reto anterior');
+    expect(controls.label(VrControllerButton.r), 'Siguiente reto');
+    expect(VrControllerContract.forDemo(legacy), same(controls));
+    expect(VrControllerContract.canonicalDemoId(legacy), id);
+    expect(VrControllerContract.declaredDemoIds, containsAll([id, legacy]));
+    expect(VrControllerContract.canonicalDemoId('other'), 'other');
+  });
+
   TestWidgetsFlutterBinding.ensureInitialized();
 
   test('VrBleWireCodec encodes and decodes 21-byte state packet losslessly', () {

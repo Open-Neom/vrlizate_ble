@@ -1,44 +1,115 @@
 # vrlizate_ble
 
-Bluetooth Low Energy (BLE) GATT duplex controller transport, mutual HMAC-SHA256 challenge-response pairing, QR onboarding UI, and automatic 5 GHz LAN UDP fast-link promotion (`VrHybridBleUdpHostLink` / `VrHybridBleUdpClientLink`) for **VRlizate SDK**.
+![Arquitectura de vrlizate_ble](doc/overview.png)
 
-## Features
+Enlace dúplex **Bluetooth Low Energy (BLE GATT)** con autenticación mutua **HMAC-SHA256**, emparejamiento por código QR y promoción automática a **UDP rápido sobre Wi-Fi 5 GHz** (`VrHybridBleUdpHostLink` / `VrHybridBleUdpClientLink`) para el **VRlizate SDK** (`v1.0.0`).
 
-- **21-Byte Binary BLE State Wire (`VrBleWireCodec`):** Encodes dual-stick, triggers, pedals, mode, and discrete buttons into a compact 21-byte frame with automatic ATT MTU fragmentation/single-packet promotion (`VrBlePacketLink`).
-- **Mutual Session Authentication (`VrBleHostPeer` / `VrBleClientPeer`):** Prevents rogue BLE centrals or spoofed advertisements from injecting input or reading session secrets.
-- **Pluggable Native GATT Peripheral (`VrBleGattPeripheralAdapter`):** Defaults to `MethodChannelVrBleGattPeripheral` (`dev.neom.ble/gatt_server` + `dev.neom.ble/gatt_server_events`), enabling zero-duplication integration with `neom_ble` on Android, iOS, and macOS or custom native GATT servers.
-- **5 GHz Hybrid BLE/UDP Upgrade (`VrHybridBleUdpHostLink` / `VrHybridBleUdpClientLink`):** Automatically upgrades authenticated BLE sessions to HMAC-authenticated UDP (`dart:io` `RawDatagramSocket`) with discrete button-edge micro-retransmit and seamless BLE failover.
-- **Experience Button Contracts (`VrControllerContract`):** Declarative per-experience controller button mapping and HUD hints.
+> Versión actual: **1.0.0**. Consulta [CHANGELOG.md](CHANGELOG.md). Permite conectar un segundo smartphone como mando VR sin requerir Internet ni servidor externo.
 
-## Platform & Host Integration Contract
+---
 
-`vrlizate_ble` is a Dart package without bundled `android/` or `ios/` native folders of its own. Its capabilities depend on the target runtime and host plugins:
+## ¿Qué resuelve y cuándo usarlo?
 
-| Layer / Role | Entry Points | Runtime & Plugin Requirements | Behavior in a Standalone SDK Host |
+- **Emparejamiento sin cables y sin latencia perceptible:** empaqueta ejes duales, gatillos, pedales, modo y botones en un frame binario exacto de **21 bytes** (`VrBleWireCodec`) que cabe en un único paquete BLE ATT.
+- **Seguridad criptográfica mutua (`VrBleHostPeer` / `VrBleClientPeer`):** desafío/respuesta HMAC-SHA256 que impide que dispositivos Bluetooth cercanos suplanten el mando o inyecten entradas.
+- **Promoción automática a 5 GHz LAN UDP:** si ambos teléfonos comparten red local, el enlace autenticado sube a UDP firmado (`VRU1`) con micro-retransmisión de pulsaciones discretas y retorno automático a BLE si cae el Wi-Fi.
+- **Telemetría rápida de manos (`fastTelemetryV1`):** mientras UDP está activo permite enviar landmarks de manos cada ~65 ms (vs. 420 ms por BLE puro), con watchdog de frescura de 700 ms.
+- **Contratos declarativos de botones (`VrDemoControls`):** una sola tabla describe qué hace cada tecla en tu experiencia para rotular tanto el teléfono mando como el HUD del visor.
+
+---
+
+## Instalación
+
+```yaml
+dependencies:
+  vrlizate_ble: ^1.0.0
+  vrlizate_joystick: ^1.0.0
+```
+
+---
+
+## Ejemplos de implementación
+
+Consulta los 3 escenarios verificables en [example/vrlizate_ble_example.dart](example/vrlizate_ble_example.dart).
+
+### 1. Codificar y decodificar un estado de mando en 21 bytes binarios
+
+```dart
+import 'dart:convert';
+import 'package:vrlizate_ble/vrlizate_ble.dart';
+
+final raw = jsonEncode({
+  'sequence': 42,
+  'mode': 'joystick',
+  'stickX': 0.75,
+  'stickY': -0.50,
+  'lookX': 0.0, 'lookY': 0.0, 'laserX': 0.0, 'laserY': 0.0,
+  'steering': 0.0, 'throttle': 0.0, 'brake': 0.0,
+  'btnA': true, 'btnR': true, 'controllerVisible': true,
+});
+
+final bytes = VrBleWireCodec.encode(raw, allowPointerPosture: true);
+assert(bytes.length == 21);
+final restored = VrBleWireCodec.decode(bytes, allowPointerPosture: true);
+```
+
+### 2. Declarar el contrato de botones de una experiencia VR
+
+```dart
+const controls = VrDemoControls(
+  'vr_space_shooter',
+  {
+    VrControllerButton.a: 'Confirmar menú',
+    VrControllerButton.b: 'Salir al lobby',
+    VrControllerButton.r: 'Disparar láser',
+    VrControllerButton.l: 'Escudo de pulso',
+  },
+  mode: RemoteControllerMode.joystick,
+);
+final hudLabels = controls.wireLabels; // {'A': 'Confirmar menú', ...}
+```
+
+### 3. Inyectar un backend nativo GATT periférico en el visor (`VrBleHost`)
+
+```dart
+// El visor requiere un backend GATT (p. ej. neom_ble en dev.neom.ble/gatt_server
+// o tu propia implementación de VrBleGattPeripheralAdapter):
+try {
+  final host = VrBleHost(gatt: myNativeGattAdapter);
+  await host.start();
+} on VrBlePeripheralUnsupportedException catch (e) {
+  // e.isBackendMissing == true  -> faltó enlazar el plugin nativo GATT
+  // e.isBackendMissing == false -> el hardware/SO no soporta modo periférico
+  debugPrint(e.message);
+}
+```
+
+---
+
+## Contrato de plataforma e integración en apps host
+
+`vrlizate_ble` no incluye carpetas nativas `android/` o `ios/` propias; cada capa declara exactamente qué requiere:
+
+| Capa / Rol | Puntos de entrada | Requisitos de runtime | Comportamiento en host standalone |
 | --- | --- | --- | --- |
-| **Wire & Mutual Auth** | `VrBleWireCodec`, `VrBlePacketLink`, `VrBleHostPeer`, `VrBleClientPeer`, `VrControllerContract` | Pure Dart (`crypto` HMAC-SHA256) | Runs in any Dart/Flutter isolate without platform channels. |
-| **5 GHz Hybrid UDP Upgrade** | `VrHybridBleUdpHostLink`, `VrHybridBleUdpClientLink` | `dart:io` (`RawDatagramSocket`, `NetworkInterface`) | Supported on Dart VM / native targets (Android, iOS, macOS, Windows, Linux); **not** available on Flutter Web. |
-| **Pairing Persistence** | `VrControllerPairingStore`, `VrVisorBleIdentityStore` | `flutter_secure_storage`, `shared_preferences` | Requires host platform implementations of those standard Pub plugins. |
-| **Controller / Central Role (Phone Mando)** | `prepareVrBleController`, `VrBleControllerConnector`, `VrBleControllerPage` | Android / iOS + standard Pub plugins `flutter_blue_plus`, `permission_handler`, `mobile_scanner` | Works directly in an Android/iOS host app after `flutter pub get` and OS Bluetooth permissions; throws `StateError` on desktop/unsupported targets. |
-| **Visor / Peripheral GATT Role** | `VrBleHost`, `VrDevicePairingPage`, `VrBleGattPeripheralAdapter` | Requires a **host-supplied BLE GATT peripheral backend**: either linking a native plugin serving `dev.neom.ble/gatt_server` + `dev.neom.ble/gatt_server_events` (e.g. `neom_ble`) or registering `VrBleGattPeripheralAdapter.defaultFactory` / passing `VrBleHost(gatt: ...)` | Fails fast with `VrBlePeripheralUnsupportedException` (`isBackendMissing: true` when the channel is unregistered, `false` when hardware/OS reports peripheral mode unsupported) **before** requesting Bluetooth permissions or opening the native `EventChannel`. |
-| **Optional Radio Capability Hints** | `VrBlePeerCapabilities` (`vrlizate/device_capabilities`) | Optional Android host `MethodChannel` or `VrBlePeerCapabilities.readPeerSummary` callback | Degrades to `null` on `MissingPluginException` or timeout (900 ms) without blocking BLE or UDP links. |
+| **Wire y Auth Mutua** | `VrBleWireCodec`, `VrBlePacketLink`, `VrBleHostPeer`, `VrBleClientPeer`, `VrControllerContract` | Pure Dart (`crypto` HMAC-SHA256) | Corre en cualquier isolate Dart/Flutter sin canales nativos. |
+| **Upgrade UDP 5 GHz** | `VrHybridBleUdpHostLink`, `VrHybridBleUdpClientLink` | `dart:io` (`RawDatagramSocket`) | Soportado en Android, iOS, macOS, Windows y Linux (**no** Flutter Web). |
+| **Persistencia de enlace** | `VrControllerPairingStore`, `VrVisorBleIdentityStore` | `flutter_secure_storage`, `shared_preferences` | Usa las implementaciones estándar de Pub. |
+| **Rol Mando (Central)** | `prepareVrBleController`, `VrBleControllerConnector`, `VrBleControllerPage` | Android / iOS + `flutter_blue_plus`, `permission_handler`, `mobile_scanner` | Funciona tras otorgar permisos Bluetooth del SO; lanza `StateError` en escritorio. |
+| **Rol Visor (Periférico GATT)** | `VrBleHost`, `VrDevicePairingPage`, `VrBleGattPeripheralAdapter` | Plugin nativo GATT (`dev.neom.ble/gatt_server`) o fábrica propia | Falla rápido con `VrBlePeripheralUnsupportedException` antes de pedir permisos. |
+| **Capacidad de radio (opcional)** | `VrBlePeerCapabilities` (`vrlizate/device_capabilities`) | `MethodChannel` opcional en Android | Degrada a `null` tras 900 ms sin bloquear BLE ni UDP. |
 
-### Error Distinction in `VrBleHost.start()`
+> **Compatibilidad `pointerPostureV1`:** capacidad booleana opt-in negociada en el handshake; mantiene exactos los tamaños de paquete `21 / 25 / 43` bytes y rechaza bits no negociados.
 
-- **`VrBlePeripheralUnsupportedException`:** Thrown when `VrBleGattPeripheralAdapter.isSupported()` returns `false`. Check `error.isBackendMissing` to distinguish an unlinked host peripheral plugin (`MissingPluginException` on `dev.neom.ble/gatt_server`) from a device/OS that lacks BLE peripheral support. `VrDevicePairingPage` surfaces `error.message` directly instead of prompting the user to grant Bluetooth permissions.
-- **`StateError` (permissions / radio state):** Thrown only after peripheral support is confirmed when Bluetooth is turned off, required OS permissions (`BLUETOOTH_CONNECT`, `BLUETOOTH_ADVERTISE`) are denied, or native GATT/advertising startup fails.
+---
 
-## License
+## Verificación
 
-Apache License 2.0 — see `LICENSE`.
+```sh
+flutter analyze
+flutter test
+```
 
-## Pointer posture compatibility
+## Licencia
 
-`pointerPostureV1` is an optional, strictly boolean capability negotiated through
-challenge/authenticate/ready. Only mutual support enables `pointerPoseReady` in
-bit2 of the mode byte; low2 mode bits and all existing flags are preserved. State,
-atomic ATT and authenticated UDP lengths remain 21/25/43 bytes. Unnegotiated bits
-are rejected; legacy peers keep their original wire format and readiness defaults
-to false at a new receiver. `pointerPostureEnabled` exposes the negotiated result.
-This transports the sender's inclination qualification; it does not measure pose
-or authenticate the physical truth of a sensor reading.
+Apache License 2.0 — consulta [LICENSE](LICENSE).

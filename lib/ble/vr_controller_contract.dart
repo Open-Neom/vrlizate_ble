@@ -99,8 +99,15 @@ abstract final class VrControllerContract {
   /// Longest caption that fits under a virtual-controller key.
   static const maxLabelLength = 14;
 
+  static const _sanctuaryId = 'vmudra_sanctuary';
+  static const _legacySanctuaryId = 'emudra_sanctuary';
+
+  /// Normalizes identifiers from deep links, saves, or connected devices.
+  static String canonicalDemoId(String demoId) =>
+      demoId == _legacySanctuaryId ? _sanctuaryId : demoId;
+
   static VrDemoControls forDemo(String demoId) =>
-      _table[demoId] ?? VrDemoControls(demoId, const {});
+      _table[canonicalDemoId(demoId)] ?? VrDemoControls(demoId, const {});
 
   static const Map<String, VrDemoControls> _table = {
     // ── Retained games ──────────────────────────────────────────────
@@ -384,11 +391,13 @@ abstract final class VrControllerContract {
       VrControllerButton.a: 'Elegir',
       VrControllerButton.b: 'Salir',
     }),
-    'emudra_sanctuary': VrDemoControls('emudra_sanctuary', {
+    _sanctuaryId: VrDemoControls(_sanctuaryId, {
       VrControllerButton.a: 'Siguiente reto',
-      VrControllerButton.b: 'Salir',
-      VrControllerButton.x: 'Calibrar manos',
-      VrControllerButton.y: 'Reiniciar',
+      VrControllerButton.b: 'Reto anterior',
+      VrControllerButton.x: 'Opciones',
+      VrControllerButton.y: 'Primer reto',
+      VrControllerButton.l: 'Reto anterior',
+      VrControllerButton.r: 'Siguiente reto',
     }),
     'spatial_photos_3d': VrDemoControls('spatial_photos_3d', {
       VrControllerButton.a: 'Abrir foto',
@@ -406,7 +415,9 @@ abstract final class VrControllerContract {
     }),
   };
 
-  /// Ids with an explicit row; the contract test checks it against the
-  /// registry so a new demo cannot ship without declaring its controls.
-  static Iterable<String> get declaredDemoIds => _table.keys;
+  /// Launch identifiers accepted by the catalog, including older deep links.
+  static Iterable<String> get declaredDemoIds sync* {
+    yield* _table.keys;
+    yield _legacySanctuaryId;
+  }
 }
