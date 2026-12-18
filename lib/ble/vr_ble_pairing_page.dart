@@ -5,6 +5,7 @@ import 'package:flutter/foundation.dart' show ValueListenable;
 import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:qr_flutter/qr_flutter.dart';
+import 'package:sint/sint.dart';
 import 'package:vrlizate/vrlizate.dart';
 import 'package:vrlizate_joystick/vrlizate_joystick.dart';
 
@@ -268,7 +269,8 @@ class VrDevicePairingPage extends StatefulWidget {
     )?
     scanHeaderBannerBuilder,
   }) {
-    final navigator = Navigator.of(context);
+    final navigator = Sint.resolveNavigator();
+    if (navigator == null) return Future<bool>.value(false);
     unawaited(
       SystemChrome.setPreferredOrientations([
         DeviceOrientation.portraitUp,
