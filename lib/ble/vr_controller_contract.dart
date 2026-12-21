@@ -317,6 +317,14 @@ abstract final class VrControllerContract {
       VrControllerButton.l: '−10 s',
       VrControllerButton.r: '+10 s',
     }),
+    'vr_youtube_360': VrDemoControls('vr_youtube_360', {
+      VrControllerButton.a: 'Abrir / pausa',
+      VrControllerButton.b: 'Atrás',
+      VrControllerButton.x: 'Controles',
+      VrControllerButton.y: 'Proyección',
+      VrControllerButton.l: 'Anterior / −10',
+      VrControllerButton.r: 'Siguiente /+10',
+    }),
     'vr_store_pass': VrDemoControls('vr_store_pass', {
       VrControllerButton.a: 'Adquirir/jugar',
       VrControllerButton.b: 'Salir',
