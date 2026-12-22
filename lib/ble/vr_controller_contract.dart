@@ -158,7 +158,7 @@ abstract final class VrControllerContract {
     'legend_of_selma': VrDemoControls('legend_of_selma', {
       VrControllerButton.a: 'Espada',
       VrControllerButton.b: 'Home',
-      VrControllerButton.x: 'Farol',
+      VrControllerButton.x: 'Dockl',
       VrControllerButton.y: 'Ciclo del día',
       VrControllerButton.l: 'Antorchas',
       VrControllerButton.r: 'Espada',
